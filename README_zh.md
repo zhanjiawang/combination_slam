@@ -82,7 +82,7 @@ catkin_make / catkin_make install
 注意：
 - 前端里程计：不同的前端里程计在start_mapping.sh脚本中进行切换，整体来说dlio精度更高，但其cpu占用也更高些
 - 前端里程计：可以支持览沃的CustomMsg和ROS的PointCloud2，对于fast_lio其分为lio_livox.launch和lio_point.launch进行区分；对于dlio其根据dlio_odom.launch中订阅的点云话题（pointcloud_topic和livox_topic）进行区分
-- 后端优化：主要的参数配置项在sam_back_end/config/params.yaml，需要修改savePCDDirectory来指定建图数据（包括关键帧点云->/pcd、关键帧位姿->pose.json、scancontext特征->sc.bin、点云地图->FullMap.pcd、建图轨迹->trajectory.pcd等）的存放位置
+- 后端优化：主要的参数配置项在sam_back_end/config/params.yaml，需要修改savePCDDirectory来指定建图数据（包括关键帧点云->/Scans、关键帧位姿->optimized_poses.txt、scancontext特征->sc.bin、点云地图->FullMap.pcd、建图轨迹->trajectory.pcd等）的存放位置
 
 ### 重建
 ![重建](docs/readme_assets/construct.png)

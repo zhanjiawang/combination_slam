@@ -62,6 +62,7 @@ double SCManager::distDirectSC(MatrixXd &_sc1, MatrixXd &_sc2) {
     num_eff_cols = num_eff_cols + 1;
   }
 
+  if (num_eff_cols == 0) return 1.0;  // 空描述子对，视为最大距离
   double sc_sim = sum_sector_similarity / num_eff_cols;
   return 1.0 - sc_sim;
 

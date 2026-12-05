@@ -1,0 +1,15 @@
+        tf::Quaternion previousPoseQuaternionTf =
+            tf::createQuaternionFromRPY(cloudKeyPoses6D->points.back().roll,
+                                        cloudKeyPoses6D->points.back().pitch,
+                                        cloudKeyPoses6D->points.back().yaw);
+        Eigen::Quaternionf previousPoseQuaternion(
+            previousPoseQuaternionTf.w(), previousPoseQuaternionTf.x(),
+            previousPoseQuaternionTf.y(), previousPoseQuaternionTf.z());
+        Eigen::Matrix3f previousPoseRotation =
+            previousPoseQuaternion.toRotationMatrix();
+        Eigen::Matrix4f previousPosePose = Eigen::Matrix4f::Identity();
+        Eigen::Vector3f previousPoseTranslation = Eigen::Vector3f(
+            cloudKeyPoses6D->points.back().x, cloudKeyPoses6D->points.back().y,
+            cloudKeyPoses6D->points.back().z);
+        previousPosePose.block<3, 3>(0, 0) = previousPoseRotation;
+        previousPosePose.block<3, 1>(0, 3) = previousPoseTranslation;

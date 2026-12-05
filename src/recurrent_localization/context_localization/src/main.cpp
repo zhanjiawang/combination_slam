@@ -5,6 +5,7 @@
 #include <message_filters/sync_policies/approximate_time.h>
 #include <message_filters/time_synchronizer.h>
 #include <nav_msgs/Odometry.h>
+#include <pcl/common/transforms.h>
 #include <pcl/filters/filter.h>
 #include <pcl/filters/voxel_grid.h>
 #include <pcl/io/pcd_io.h>
@@ -60,6 +61,9 @@ std::string work_mode_;
 std::string program_path_;
 std::string localization_mode_;
 int cache_size_;
+int feature_size_;
+float filter_leaf_size_;
+float feature_leaf_size_;
 int localization_fps_;
 std::string relative_path_;
 float lidar_max_range_;
@@ -69,12 +73,15 @@ float ndt_residual_outlier_threshold_;
 int ndt_constraint_number_threshold_;
 float ndt_convergence_condition_threshold_;
 
-std::shared_ptr<message_filters::Synchronizer<SyncPosedPointCloudPol>>
-    sync_posed_point_cloud_ = nullptr;
+// 注意：Subscriber 必须声明在对应 Synchronizer 之前。
+// C++ 全局变量按声明逆序析构，Synchronizer 需要先于 Subscriber 析构，
+// 否则 disconnectAll() 会访问已析构 Subscriber 的 boost::mutex。
 std::shared_ptr<message_filters::Subscriber<nav_msgs::Odometry>>
     sub_front_end_odom_ = nullptr;
 std::shared_ptr<message_filters::Subscriber<sensor_msgs::PointCloud2>>
     sub_front_end_cloud_ = nullptr;
+std::shared_ptr<message_filters::Synchronizer<SyncPosedPointCloudPol>>
+    sync_posed_point_cloud_ = nullptr;
 
 ros::Subscriber sub_lidar_cloud_;
 ros::Subscriber sub_context_global_localization_;
@@ -118,6 +125,14 @@ void ReadParam(ros::NodeHandle &nh) {
   std::cout << "localization_mode: " << localization_mode_ << std::endl;
   nh.param<int>("context_localization/cache_size", cache_size_, 10);
   std::cout << "cache_size: " << cache_size_ << std::endl;
+  nh.param<int>("context_localization/feature_size", feature_size_, 5);
+  std::cout << "feature_size: " << feature_size_ << std::endl;
+  nh.param<float>("context_localization/filter_leaf_size", filter_leaf_size_,
+                  0.5);
+  std::cout << "filter_leaf_size: " << filter_leaf_size_ << std::endl;
+  nh.param<float>("context_localization/feature_leaf_size", feature_leaf_size_,
+                  0.3);
+  std::cout << "feature_leaf_size: " << feature_leaf_size_ << std::endl;
   nh.param<int>("context_localization/localization_fps", localization_fps_, 10);
   std::cout << "localization_fps: " << localization_fps_ << std::endl;
   nh.param<float>("context_localization/lidar_max_range", lidar_max_range_,
@@ -148,16 +163,17 @@ void ReadPose(std::string &path, float &range) {
   if (pose_file.is_open()) {
     std::string line;
     while (getline(pose_file, line)) {
-      if (line.length() > 6) {
+      if (line.length() > 8) {
+        int index;
         float x;
         float y;
         float z;
-        float qw;
         float qx;
         float qy;
         float qz;
+        float qw;
         std::stringstream string_stream(line);
-        string_stream >> x >> y >> z >> qw >> qx >> qy >> qz;
+        string_stream >>index>> x >> y >> z >> qx >> qy >> qz >> qw;
         Eigen::Quaternionf rotation_quaternion;
         rotation_quaternion.w() = qw;
         rotation_quaternion.x() = qx;
@@ -278,7 +294,7 @@ void ViewMapPoints() {
 
   for (int i = 0; i < pose_matrix_vector_.size(); i++) {
     std::string scan_name = program_path_ + "/data/" + relative_path_ +
-                            "/pcd/" + std::to_string(i) + ".pcd";
+                            "/Scans/" + std::to_string(i) + ".pcd";
     pcl::PointCloud<pcl::PointXYZ>::Ptr point_cloud(
         new pcl::PointCloud<pcl::PointXYZ>);
     if (pcl::io::loadPCDFile<pcl::PointXYZ>(scan_name, *point_cloud) == -1) {
@@ -290,7 +306,8 @@ void ViewMapPoints() {
         new pcl::PointCloud<pcl::PointXYZ>);
     pcl::VoxelGrid<pcl::PointXYZ> voxel_grid;
     voxel_grid.setInputCloud(point_cloud);
-    voxel_grid.setLeafSize(0.5, 0.5, 0.5);
+    voxel_grid.setLeafSize(filter_leaf_size_, filter_leaf_size_,
+                           filter_leaf_size_);
     voxel_grid.filter(*point_cloud_filtered);
 
     pcl::PointCloud<pcl::PointXYZ>::Ptr point_cloud_transformed(
@@ -382,7 +399,8 @@ void LidarLocalization() {
           new pcl::PointCloud<pcl::PointXYZ>);
       pcl::VoxelGrid<pcl::PointXYZ> voxel_grid;
       voxel_grid.setInputCloud(point_cloud);
-      voxel_grid.setLeafSize(0.5, 0.5, 0.5);
+      voxel_grid.setLeafSize(filter_leaf_size_, filter_leaf_size_,
+                             filter_leaf_size_);
       voxel_grid.filter(*point_cloud_filtered);
 
       //根据猜测位姿进行NDT位姿优化
@@ -602,6 +620,8 @@ void PosedPointCloudCallback(
 void ContextGlobalLocalizationCallback(std_msgs::Bool::ConstPtr msg) {
   pcl::PointCloud<pcl::PointXYZ>::Ptr point_cloud(
       new pcl::PointCloud<pcl::PointXYZ>);
+  pcl::PointCloud<pcl::PointXYZ>::Ptr feature_cloud(
+      new pcl::PointCloud<pcl::PointXYZ>);
 
   if (localization_mode_ == "pure_point_cloud") {
     std::unique_lock<std::mutex> lock(timed_point_clouds_mutex_);
@@ -610,6 +630,19 @@ void ContextGlobalLocalizationCallback(std_msgs::Bool::ConstPtr msg) {
       //深拷贝点云
       pcl::copyPointCloud(*timed_point_clouds_.front().point_cloud,
                           *point_cloud);
+
+      //注意，这里要求机器人不动，否则feature_size_应该设置为1
+      int featrue_num = timed_point_clouds_.size() < feature_size_
+                            ? timed_point_clouds_.size()
+                            : feature_size_;
+      for (int i = 0; i < featrue_num; i++) {
+        pcl::PointCloud<pcl::PointXYZ>::Ptr feature_cloud_part(
+            new pcl::PointCloud<pcl::PointXYZ>);
+        //深拷贝点云
+        pcl::copyPointCloud(*timed_point_clouds_[i].point_cloud,
+                            *feature_cloud_part);
+        (*feature_cloud) += (*feature_cloud_part);
+      }
       lock.unlock();
     } else {
       lock.unlock();
@@ -624,6 +657,22 @@ void ContextGlobalLocalizationCallback(std_msgs::Bool::ConstPtr msg) {
       //深拷贝点云
       pcl::copyPointCloud(*timed_posed_point_clouds_.front().point_cloud,
                           *point_cloud);
+      int featrue_num = timed_posed_point_clouds_.size() < feature_size_
+                            ? timed_posed_point_clouds_.size()
+                            : feature_size_;
+      // 缓存点云是各自时刻的 base 系，用里程计位姿统一变换到最新一帧的
+      // base 系下再拼接：p_base = T_current^-1 * T_i * p_i
+      const Eigen::Matrix4f current_base_inv =
+          timed_posed_point_clouds_.front().pose.inverse();
+      for (int i = 0; i < featrue_num; i++) {
+        pcl::PointCloud<pcl::PointXYZ>::Ptr feature_cloud_part(
+            new pcl::PointCloud<pcl::PointXYZ>);
+        Eigen::Matrix4f relative_pose =
+            current_base_inv * timed_posed_point_clouds_[i].pose;
+        pcl::transformPointCloud(*timed_posed_point_clouds_[i].point_cloud,
+                                 *feature_cloud_part, relative_pose);
+        (*feature_cloud) += (*feature_cloud_part);
+      }
       lock.unlock();
     } else {
       lock.unlock();
@@ -639,17 +688,18 @@ void ContextGlobalLocalizationCallback(std_msgs::Bool::ConstPtr msg) {
 
   //如果为真使用scancontext进行重定位，如果为假使用建图原点默认值作为重定位值
   if (msg->data == true) {
+    pcl::PointCloud<pcl::PointXYZI>::Ptr feature_cloud_withintensity(
+        new pcl::PointCloud<pcl::PointXYZI>);
+    pcl::copyPointCloud(*feature_cloud, *feature_cloud_withintensity);
+    sc_manager_->makeAndSaveScancontextAndKeys(*feature_cloud_withintensity);
+
     pcl::PointCloud<pcl::PointXYZ>::Ptr point_cloud_filtered(
         new pcl::PointCloud<pcl::PointXYZ>);
     pcl::VoxelGrid<pcl::PointXYZ> voxel_grid;
     voxel_grid.setInputCloud(point_cloud);
-    voxel_grid.setLeafSize(0.4, 0.4, 0.4);
+    voxel_grid.setLeafSize(feature_leaf_size_, feature_leaf_size_,
+                           feature_leaf_size_);
     voxel_grid.filter(*point_cloud_filtered);
-
-    pcl::PointCloud<pcl::PointXYZI>::Ptr pointi_cloud_filtered(
-        new pcl::PointCloud<pcl::PointXYZI>);
-    pcl::copyPointCloud(*point_cloud_filtered, *pointi_cloud_filtered);
-    sc_manager_->makeAndSaveScancontextAndKeys(*pointi_cloud_filtered);
 
     std::vector<DistYawIndex> dist_yaw_indexs;
     for (int i = 0; i < pose_matrix_vector_.size(); i++) {
@@ -684,7 +734,7 @@ void ContextGlobalLocalizationCallback(std_msgs::Bool::ConstPtr msg) {
           pose_matrix_vector_[dist_yaw_indexs[i].index];
       Eigen::Matrix4f scancontext_yaw_transformation =
           Eigen::Matrix4f::Identity();
-      EulerTranslation2Matrix(0.0, 0.0, dist_yaw_indexs[i].yaw, 0.0, 0.0, 0.0,
+      EulerTranslation2Matrix(0.0, 0.0, -dist_yaw_indexs[i].yaw, 0.0, 0.0, 0.0,
                               scancontext_yaw_transformation);
       candidate_localization_pose =
           candidate_localization_pose * scancontext_yaw_transformation;
@@ -840,7 +890,7 @@ void ConstructOctreeMap(float map_range) {
 
   for (int i = 0; i < pose_matrix_vector_.size(); i++) {
     std::string scan_name = program_path_ + "/data/" + relative_path_ +
-                            "/pcd/" + std::to_string(i) + ".pcd";
+                            "/Scans/" + std::to_string(i) + ".pcd";
     pcl::PointCloud<pcl::PointXYZ>::Ptr point_cloud(
         new pcl::PointCloud<pcl::PointXYZ>);
     if (pcl::io::loadPCDFile<pcl::PointXYZ>(scan_name, *point_cloud) == -1) {
@@ -1004,7 +1054,7 @@ int main(int argc, char *argv[]) {
 
   //读位姿数据，同时估计八叉树地图的跨度
   std::string pose_name =
-      program_path_ + "/data/" + relative_path_ + "/pose.json";
+      program_path_ + "/data/" + relative_path_ + "/optimized_poses.txt";
   std::cout << "pose_name: " << pose_name << std::endl;
   float map_range;
   ReadPose(pose_name, map_range);

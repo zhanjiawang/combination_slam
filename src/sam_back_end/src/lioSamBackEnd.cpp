@@ -1,3 +1,5 @@
+#include <cmath>
+
 #include <gtsam/geometry/Pose3.h>
 #include <gtsam/geometry/Rot3.h>
 #include <gtsam/inference/Symbol.h>
@@ -19,11 +21,6 @@
 std::string m_package_path;
 std::string program_path;
 
-float normal_radius = 2.0;
-float feature_radius = 5.0;
-float noise_bound = 0.2;
-float voxel_grid_size = 0.5;
-
 using namespace gtsam;
 
 using symbol_shorthand::B;  // Bias  (ax,ay,az,gx,gy,gz)
@@ -44,9 +41,6 @@ struct PointXYZIRPYT {
   double time;
   EIGEN_MAKE_ALIGNED_OPERATOR_NEW  // make sure our new allocators are aligned
 } EIGEN_ALIGN16;  // enforce SSE padding for correct memory alignment
-
-// giseop
-enum class SCInputType { SINGLE_SCAN_FULL, SINGLE_SCAN_FEAT, MULTI_SCAN_FEAT };
 
 POINT_CLOUD_REGISTER_POINT_STRUCT(
     PointXYZIRPYT,
@@ -77,18 +71,21 @@ class mapOptimization : public ParamServer {
   ros::Publisher pubRecentKeyFrame;
   ros::Publisher pubLoopConstraintEdge;
 
-  shared_ptr<message_filters::Synchronizer<syncOdomCloudPol>> syncSubOdomCloud =
-      nullptr;
+  // 注意：Subscriber 必须声明在对应 Synchronizer 之前。
+  // C++ 成员按声明逆序析构，Synchronizer 需要先于 Subscriber 析构，
+  // 否则 disconnectAll() 会访问已析构 Subscriber 的 boost::mutex。
   shared_ptr<message_filters::Subscriber<nav_msgs::Odometry>> subOdom = nullptr;
   shared_ptr<message_filters::Subscriber<sensor_msgs::PointCloud2>> subCloud =
       nullptr;
+  shared_ptr<message_filters::Synchronizer<syncOdomCloudPol>> syncSubOdomCloud =
+      nullptr;
 
-  shared_ptr<message_filters::Synchronizer<syncFixHeadingPol>>
-      syncSubFixHeading = nullptr;
   shared_ptr<message_filters::Subscriber<sensor_msgs::NavSatFix>> subFix =
       nullptr;
   shared_ptr<message_filters::Subscriber<geometry_msgs::QuaternionStamped>>
       subHeading = nullptr;
+  shared_ptr<message_filters::Synchronizer<syncFixHeadingPol>>
+      syncSubFixHeading = nullptr;
 
   ros::Subscriber subGPS;
   ros::Subscriber subLoop;
@@ -103,7 +100,7 @@ class mapOptimization : public ParamServer {
 
   pcl::PointCloud<PointType>::Ptr cloudKeyPoses3D;
   pcl::PointCloud<PointTypePose>::Ptr cloudKeyPoses6D;
-  pcl::PointCloud<PointTypePose>::Ptr cloudKeyOdom6D;
+  pcl::PointCloud<PointTypePose>::Ptr cloudKeyOdoms6D;
   pcl::PointCloud<PointType>::Ptr copy_cloudKeyPoses3D;
   pcl::PointCloud<PointTypePose>::Ptr copy_cloudKeyPoses6D;
 
@@ -130,10 +127,14 @@ class mapOptimization : public ParamServer {
   ros::Time timeLaserInfoStamp;
   double timeLaserInfoCur;
 
-  float transformTobeMapped[6];
+  float poseTobeMapped[6];
+  float odomTobeMapped[6];
 
   std::mutex mtx;
   std::mutex mtxLoopInfo;
+
+  double timeExecuteLoop;
+  double timePreviousLoop = 0;
 
   bool isDegenerate = false;
   cv::Mat matP;
@@ -215,22 +216,122 @@ class mapOptimization : public ParamServer {
 
     downSizeFilterFull.setLeafSize(mappingSurfLeafSize, mappingSurfLeafSize,
                                    mappingSurfLeafSize);
-    downSizeFilterICP.setLeafSize(mappingSurfLeafSize, mappingSurfLeafSize,
-                                  mappingSurfLeafSize);
+    downSizeFilterICP.setLeafSize(loopingSurfLeafSize, loopingSurfLeafSize,
+                                  loopingSurfLeafSize);
     downSizeFilterSurroundingKeyPoses.setLeafSize(
         surroundingKeyframeDensity, surroundingKeyframeDensity,
         surroundingKeyframeDensity);  // for surrounding key poses of
-                                      // scan-to-map optimization
+    // scan-to-map optimization
 
     allocateMemory();
-    // std::string pcd_path = program_path + "/data/" + savePCDDirectory +
-    // "/pcd/"; createDirectoryIfNotExists(pcd_path);
+  }
+
+  void rotationToRPY(Eigen::Matrix3f &rotation, Eigen::Vector3f &rpy) {
+    Eigen::Quaternionf quaternion(rotation);
+
+    tf::Quaternion quaternionTf(quaternion.x(), quaternion.y(), quaternion.z(),
+                                quaternion.w());
+    double quaternionTfRoll, quaternionTfPitch, quaternionTfTYaw;
+    tf::Matrix3x3(quaternionTf)
+        .getRPY(quaternionTfRoll, quaternionTfPitch, quaternionTfTYaw);
+    rpy[0] = quaternionTfRoll;
+    rpy[1] = quaternionTfPitch;
+    rpy[2] = quaternionTfTYaw;
+  }
+
+  void geometryQuaternionToRPY(geometry_msgs::Quaternion &geometryQuaternion,
+                               Eigen::Vector3f &rpy) {
+    tf::Quaternion quaternionTf;
+    tf::quaternionMsgToTF(geometryQuaternion, quaternionTf);
+    double quaternionTfRoll, quaternionTfPitch, quaternionTfTYaw;
+    tf::Matrix3x3(quaternionTf)
+        .getRPY(quaternionTfRoll, quaternionTfPitch, quaternionTfTYaw);
+    rpy[0] = quaternionTfRoll;
+    rpy[1] = quaternionTfPitch;
+    rpy[2] = quaternionTfTYaw;
+  }
+
+  void geometryPoseToPose(geometry_msgs::Pose &geometryPose,
+                          Eigen::Matrix4f &pose) {
+    Eigen::Quaternionf quaternion(
+        geometryPose.orientation.w, geometryPose.orientation.x,
+        geometryPose.orientation.y, geometryPose.orientation.z);
+    Eigen::Matrix3f rotation = quaternion.toRotationMatrix();
+    Eigen::Vector3f translation =
+        Eigen::Vector3f(geometryPose.position.x, geometryPose.position.y,
+                        geometryPose.position.z);
+    pose.block<3, 3>(0, 0) = rotation;
+    pose.block<3, 1>(0, 3) = translation;
+  }
+
+  void pointPoseToPose(PointTypePose &pointPose, Eigen::Matrix4f &pose) {
+    tf::Quaternion quaternionTf = tf::createQuaternionFromRPY(
+        pointPose.roll, pointPose.pitch, pointPose.yaw);
+    Eigen::Quaternionf quaternion(quaternionTf.w(), quaternionTf.x(),
+                                  quaternionTf.y(), quaternionTf.z());
+    Eigen::Matrix3f rotation = quaternion.toRotationMatrix();
+    Eigen::Vector3f translation =
+        Eigen::Vector3f(pointPose.x, pointPose.y, pointPose.z);
+    pose.block<3, 3>(0, 0) = rotation;
+    pose.block<3, 1>(0, 3) = translation;
+  }
+
+  //欧拉角和平移向量转变化矩阵
+  void EulerTranslation2Matrix(float roll, float pitch, float yaw, float tx,
+                               float ty, float tz, Eigen::Matrix4f &pose) {
+    Eigen::AngleAxisf rollAngle(roll, Eigen::Vector3f::UnitX());
+    Eigen::AngleAxisf pitchAngle(pitch, Eigen::Vector3f::UnitY());
+    Eigen::AngleAxisf yawAngle(yaw, Eigen::Vector3f::UnitZ());
+
+    Eigen::Matrix3f rotation =
+        (yawAngle * pitchAngle * rollAngle).toRotationMatrix();
+
+    Eigen::Vector3f translation = Eigen::Vector3f(tx, ty, tz);
+    pose.block<3, 3>(0, 0) = rotation;
+    pose.block<3, 1>(0, 3) = translation;
+  }
+
+  gtsam::Pose3 pclPointTogtsamPose3(PointTypePose thisPoint) {
+    return gtsam::Pose3(
+        gtsam::Rot3::RzRyRx(double(thisPoint.roll), double(thisPoint.pitch),
+                            double(thisPoint.yaw)),
+        gtsam::Point3(double(thisPoint.x), double(thisPoint.y),
+                      double(thisPoint.z)));
+  }
+
+  gtsam::Pose3 trans2gtsamPose(float transformIn[]) {
+    return gtsam::Pose3(
+        gtsam::Rot3::RzRyRx(transformIn[0], transformIn[1], transformIn[2]),
+        gtsam::Point3(transformIn[3], transformIn[4], transformIn[5]));
+  }
+
+  Eigen::Affine3f pclPointToAffine3f(PointTypePose thisPoint) {
+    return pcl::getTransformation(thisPoint.x, thisPoint.y, thisPoint.z,
+                                  thisPoint.roll, thisPoint.pitch,
+                                  thisPoint.yaw);
+  }
+
+  Eigen::Affine3f trans2Affine3f(float transformIn[]) {
+    return pcl::getTransformation(transformIn[3], transformIn[4],
+                                  transformIn[5], transformIn[0],
+                                  transformIn[1], transformIn[2]);
+  }
+
+  PointTypePose trans2PointTypePose(float transformIn[]) {
+    PointTypePose thisPose6D;
+    thisPose6D.x = transformIn[3];
+    thisPose6D.y = transformIn[4];
+    thisPose6D.z = transformIn[5];
+    thisPose6D.roll = transformIn[0];
+    thisPose6D.pitch = transformIn[1];
+    thisPose6D.yaw = transformIn[2];
+    return thisPose6D;
   }
 
   void allocateMemory() {
     cloudKeyPoses3D.reset(new pcl::PointCloud<PointType>());
     cloudKeyPoses6D.reset(new pcl::PointCloud<PointTypePose>());
-    cloudKeyOdom6D.reset(new pcl::PointCloud<PointTypePose>());
+    cloudKeyOdoms6D.reset(new pcl::PointCloud<PointTypePose>());
     copy_cloudKeyPoses3D.reset(new pcl::PointCloud<PointType>());
     copy_cloudKeyPoses6D.reset(new pcl::PointCloud<PointTypePose>());
     laserCloudGnssPose.reset(new pcl::PointCloud<pcl::PointXYZ>());
@@ -245,7 +346,8 @@ class mapOptimization : public ParamServer {
     coeffSel.reset(new pcl::PointCloud<PointType>());
 
     for (int i = 0; i < 6; ++i) {
-      transformTobeMapped[i] = 0;
+      poseTobeMapped[i] = 0;
+      odomTobeMapped[i] = 0;
     }
 
     matP = cv::Mat(6, 6, CV_32F, cv::Scalar::all(0));
@@ -253,14 +355,12 @@ class mapOptimization : public ParamServer {
 
   void laserCloudInfoHandler(const nav_msgs::OdometryConstPtr &odom_msg,
                              const sensor_msgs::PointCloud2ConstPtr &pcd_msg) {
-    // std::cout<<" laserCloudInfoHandler Callback!!!!! "<<std::endl;
     // extract time stamp
     timeLaserInfoStamp = pcd_msg->header.stamp;
     timeLaserInfoCur =
         ros::Time::now().toSec();  // pcd_msg->header.stamp.toSec();
 
     // extract info and feature cloud
-    // cloudInfo = *msgIn;
     pcl::fromROSMsg(*pcd_msg, *laserCloudFullLast);
 
     std::lock_guard<std::mutex> lock(mtx);
@@ -269,28 +369,65 @@ class mapOptimization : public ParamServer {
     if (timeLaserInfoCur - timeLastProcessing >= mappingProcessInterval) {
       timeLastProcessing = timeLaserInfoCur;
 
-      // updateInitialGuess();
-
-      // extractSurroundingKeyFrames();
-
       downsampleCurrentScan();
 
-      // scan2MapOptimization();
+      if (cloudKeyOdoms6D->size() == 0) {
+        Eigen::Vector3f currentOdomRPY = Eigen::Vector3f::Zero();
+        geometry_msgs::Quaternion currentOdomGeometryQuaternion =
+            odom_msg->pose.pose.orientation;
+        geometryQuaternionToRPY(currentOdomGeometryQuaternion, currentOdomRPY);
+        poseTobeMapped[0] = currentOdomRPY[0];
+        poseTobeMapped[1] = currentOdomRPY[1];
+        poseTobeMapped[2] = currentOdomRPY[2];
+        poseTobeMapped[3] = odom_msg->pose.pose.position.x;
+        poseTobeMapped[4] = odom_msg->pose.pose.position.y;
+        poseTobeMapped[5] = odom_msg->pose.pose.position.z;
 
-      tf::Quaternion quaternionTobeMapped;
-      tf::quaternionMsgToTF(odom_msg->pose.pose.orientation,
-                            quaternionTobeMapped);
-      double quaternionTobeMappedRoll, quaternionTobeMappedPitch,
-          quaternionTobeMappedYaw;
-      tf::Matrix3x3(quaternionTobeMapped)
-          .getRPY(quaternionTobeMappedRoll, quaternionTobeMappedPitch,
-                  quaternionTobeMappedYaw);
-      transformTobeMapped[0] = quaternionTobeMappedRoll;
-      transformTobeMapped[1] = quaternionTobeMappedPitch;
-      transformTobeMapped[2] = quaternionTobeMappedYaw;
-      transformTobeMapped[3] = odom_msg->pose.pose.position.x;
-      transformTobeMapped[4] = odom_msg->pose.pose.position.y;
-      transformTobeMapped[5] = odom_msg->pose.pose.position.z;
+        odomTobeMapped[0] = currentOdomRPY[0];
+        odomTobeMapped[1] = currentOdomRPY[1];
+        odomTobeMapped[2] = currentOdomRPY[2];
+        odomTobeMapped[3] = odom_msg->pose.pose.position.x;
+        odomTobeMapped[4] = odom_msg->pose.pose.position.y;
+        odomTobeMapped[5] = odom_msg->pose.pose.position.z;
+      } else {
+        Eigen::Matrix4f currentOdomPose = Eigen::Matrix4f::Identity();
+        geometry_msgs::Pose currentOdomGeometryPose = odom_msg->pose.pose;
+        geometryPoseToPose(currentOdomGeometryPose, currentOdomPose);
+
+        Eigen::Vector3f currentOdomRPY = Eigen::Vector3f::Zero();
+        geometry_msgs::Quaternion currentOdomGeometryQuaternion =
+            odom_msg->pose.pose.orientation;
+        geometryQuaternionToRPY(currentOdomGeometryQuaternion, currentOdomRPY);
+        odomTobeMapped[0] = currentOdomRPY[0];
+        odomTobeMapped[1] = currentOdomRPY[1];
+        odomTobeMapped[2] = currentOdomRPY[2];
+        odomTobeMapped[3] = odom_msg->pose.pose.position.x;
+        odomTobeMapped[4] = odom_msg->pose.pose.position.y;
+        odomTobeMapped[5] = odom_msg->pose.pose.position.z;
+
+        Eigen::Matrix4f previousOdomPose = Eigen::Matrix4f::Identity();
+        pointPoseToPose(cloudKeyOdoms6D->points.back(), previousOdomPose);
+
+        Eigen::Matrix4f relativeOdomPose =
+            currentOdomPose * previousOdomPose.inverse();
+
+        Eigen::Matrix4f previousPosePose = Eigen::Matrix4f::Identity();
+        pointPoseToPose(cloudKeyPoses6D->points.back(), previousPosePose);
+
+        Eigen::Matrix4f correctedOdomPose = relativeOdomPose * previousPosePose;
+
+        Eigen::Matrix3f correctedOdomRotation =
+            correctedOdomPose.block<3, 3>(0, 0);
+        Eigen::Vector3f correctedOdomRPY = Eigen::Vector3f::Zero();
+        rotationToRPY(correctedOdomRotation, correctedOdomRPY);
+
+        poseTobeMapped[0] = correctedOdomRPY[0];
+        poseTobeMapped[1] = correctedOdomRPY[1];
+        poseTobeMapped[2] = correctedOdomRPY[2];
+        poseTobeMapped[3] = correctedOdomPose(0, 3);
+        poseTobeMapped[4] = correctedOdomPose(1, 3);
+        poseTobeMapped[5] = correctedOdomPose(2, 3);
+      }
 
       saveKeyFramesAndFactor();
 
@@ -377,59 +514,23 @@ class mapOptimization : public ParamServer {
     return cloudOut;
   }
 
-  gtsam::Pose3 pclPointTogtsamPose3(PointTypePose thisPoint) {
-    return gtsam::Pose3(
-        gtsam::Rot3::RzRyRx(double(thisPoint.roll), double(thisPoint.pitch),
-                            double(thisPoint.yaw)),
-        gtsam::Point3(double(thisPoint.x), double(thisPoint.y),
-                      double(thisPoint.z)));
-  }
-
-  gtsam::Pose3 trans2gtsamPose(float transformIn[]) {
-    return gtsam::Pose3(
-        gtsam::Rot3::RzRyRx(transformIn[0], transformIn[1], transformIn[2]),
-        gtsam::Point3(transformIn[3], transformIn[4], transformIn[5]));
-  }
-
-  Eigen::Affine3f pclPointToAffine3f(PointTypePose thisPoint) {
-    return pcl::getTransformation(thisPoint.x, thisPoint.y, thisPoint.z,
-                                  thisPoint.roll, thisPoint.pitch,
-                                  thisPoint.yaw);
-  }
-
-  Eigen::Affine3f trans2Affine3f(float transformIn[]) {
-    return pcl::getTransformation(transformIn[3], transformIn[4],
-                                  transformIn[5], transformIn[0],
-                                  transformIn[1], transformIn[2]);
-  }
-
-  PointTypePose trans2PointTypePose(float transformIn[]) {
-    PointTypePose thisPose6D;
-    thisPose6D.x = transformIn[3];
-    thisPose6D.y = transformIn[4];
-    thisPose6D.z = transformIn[5];
-    thisPose6D.roll = transformIn[0];
-    thisPose6D.pitch = transformIn[1];
-    thisPose6D.yaw = transformIn[2];
-    return thisPose6D;
-  }
-
   bool saveMapService(sam_back_end::save_mapRequest &req,
                       sam_back_end::save_mapResponse &res) {
     string saveMapDirectory;
 
-    cout << "****************************************************" << endl;
-    cout << "Saving map to pcd files ..." << endl;
+    std::cout << "****************************************************"
+              << std::endl;
+    std::cout << "Saving map to pcd files ..." << std::endl;
     if (req.destination.empty())
       saveMapDirectory = program_path + "/data/" + savePCDDirectory;
     else
       saveMapDirectory = std::getenv("HOME") + req.destination;
-    cout << "Save destination: " << saveMapDirectory << endl;
+    std::cout << "Save destination: " << saveMapDirectory << std::endl;
     // create directory and remove old files;
     int unused =
         system((std::string("exec rm -rf ") + saveMapDirectory).c_str());
     unused =
-        system((std::string("mkdir -p ") + saveMapDirectory + "/pcd/").c_str());
+        system((std::string("mkdir -p ") + saveMapDirectory + "/Scans/").c_str());
     // save key frame transformations
     pcl::io::savePCDFileBinary(saveMapDirectory + "/trajectory.pcd",
                                *cloudKeyPoses3D);
@@ -443,35 +544,35 @@ class mapOptimization : public ParamServer {
     pcl::PointCloud<PointType>::Ptr globalMapCloud(
         new pcl::PointCloud<PointType>());
 
-    std::string poseName = saveMapDirectory + "/pose.json";
+    std::string poseName = saveMapDirectory + "/optimized_poses.txt";
     std::ofstream poseFile(poseName);
     if (!poseFile.is_open()) {
-      std::cout << "create pose.json failed" << std::endl;
+      std::cout << "create optimized_poses.txt failed" << std::endl;
       return false;
     }
     for (int i = 0; i < (int)cloudKeyPoses3D->size(); i++) {
       tf::Quaternion quaternion_tf = tf::createQuaternionFromRPY(
           cloudKeyPoses6D->points[i].roll, cloudKeyPoses6D->points[i].pitch,
           cloudKeyPoses6D->points[i].yaw);
-      poseFile << std::to_string(cloudKeyPoses6D->points[i].x) << " "
+      poseFile <<i<<" "<< std::to_string(cloudKeyPoses6D->points[i].x) << " "
                << std::to_string(cloudKeyPoses6D->points[i].y) << " "
                << std::to_string(cloudKeyPoses6D->points[i].z) << " "
-               << std::to_string(quaternion_tf.w()) << " "
                << std::to_string(quaternion_tf.x()) << " "
                << std::to_string(quaternion_tf.y()) << " "
-               << std::to_string(quaternion_tf.z()) << std::endl;
+               << std::to_string(quaternion_tf.z()) << " "
+               << std::to_string(quaternion_tf.w()) << std::endl;
       std::string pcdName =
-          saveMapDirectory + "/pcd/" + std::to_string(i) + ".pcd";
+          saveMapDirectory + "/Scans/" + std::to_string(i) + ".pcd";
       pcl::io::savePCDFileBinary(pcdName, *rawCloudKeyFrames[i]);
       *globalFullCloud += *transformPointCloud(fullCloudKeyFrames[i],
                                                &cloudKeyPoses6D->points[i]);
-      cout << "\r" << std::flush << "Processing feature cloud " << i << " of "
-           << cloudKeyPoses6D->size() << " ...";
+      std::cout << "\r" << std::flush << "Processing feature cloud " << i
+                << " of " << cloudKeyPoses6D->size() << " ...";
     }
     poseFile.close();
 
     if (req.resolution != 0) {
-      cout << "\n\nSave resolution: " << req.resolution << endl;
+      std::cout << "\n\nSave resolution: " << req.resolution << std::endl;
       downSizeFilterFull.setInputCloud(globalFullCloud);
       downSizeFilterFull.setLeafSize(req.resolution, req.resolution,
                                      req.resolution);
@@ -496,12 +597,13 @@ class mapOptimization : public ParamServer {
     std::string scName = saveMapDirectory + "/sc.bin";
     bool sc_save = scManager.savePolarContexts(scName);
     if (!sc_save) {
-      cout << "Saving scancontex failed\n" << endl;
+      std::cout << "Saving scancontex failed\n" << std::endl;
       return false;
     }
 
-    cout << "****************************************************" << endl;
-    cout << "Saving map to pcd files completed\n" << endl;
+    std::cout << "****************************************************"
+              << std::endl;
+    std::cout << "Saving map to pcd files completed\n" << std::endl;
 
     return true;
   }
@@ -519,7 +621,7 @@ class mapOptimization : public ParamServer {
     sam_back_end::save_mapResponse res;
 
     if (!saveMapService(req, res)) {
-      cout << "Fail to save map" << endl;
+      std::cout << "Fail to save map" << std::endl;
     }
   }
 
@@ -591,10 +693,9 @@ class mapOptimization : public ParamServer {
                  timeLaserInfoStamp, mapFrame);
   }
 
-  void voxelFilter(pcl::PointCloud<pcl::PointXYZ>::Ptr &cloud_in,
-                   pcl::PointCloud<pcl::PointXYZ>::Ptr &cloud_out,
-                   float gridsize) {
-    pcl::VoxelGrid<pcl::PointXYZ> vox_grid;
+  void voxelFilter(pcl::PointCloud<PointType>::Ptr &cloud_in,
+                   pcl::PointCloud<PointType>::Ptr &cloud_out, float gridsize) {
+    pcl::VoxelGrid<PointType> vox_grid;
     vox_grid.setLeafSize(gridsize, gridsize, gridsize);
     vox_grid.setInputCloud(cloud_in);
     vox_grid.filter(*cloud_out);
@@ -628,27 +729,51 @@ class mapOptimization : public ParamServer {
     *copy_cloudKeyPoses6D = *cloudKeyPoses6D;
     mtx.unlock();
 
+    timeExecuteLoop = ros::Time::now().toSec();
+    if (timePreviousLoop == 0) {
+      timePreviousLoop = timeExecuteLoop;
+    }
+    double timeBeginPreviousLoopDuration = timeExecuteLoop - timePreviousLoop;
+    float rectHistoryKeyframeSearchRadius =
+        (errorTimeGrowthCoefficient * timeBeginPreviousLoopDuration) <
+                historyKeyframeSearchRadius
+            ? historyKeyframeSearchRadius
+            : (errorTimeGrowthCoefficient * timeBeginPreviousLoopDuration);
+
+    std::cout << "rectHistoryKeyframeSearchRadius: "
+              << rectHistoryKeyframeSearchRadius << std::endl;
+
     clock_t start_loop_time = clock();
     std::vector<int> loopCandidateIndex;
-    if (detectLoopClosureDistanceCandidate(loopCandidateIndex) == false) {
+    if (detectLoopClosureCandidate(loopCandidateIndex,
+                                   rectHistoryKeyframeSearchRadius) == false) {
       return;
     }
     int loopKeyCur = copy_cloudKeyPoses3D->size() - 1;
     int loopKeyPre = -1;
-    double min_dist = 10000000;  // init with somthing large
+    double minDist = 10000000;  // init with somthing large
+    float minAngle = 0;
     for (int i = 0; i < loopCandidateIndex.size(); i++) {
       auto comapreResult =
           scManager.compareCurrentAndIndexed(loopCandidateIndex[i]);
-      double candidate_dist = comapreResult.first;
-      float candidate_yaw_diff_rad = comapreResult.second;
-      if (candidate_dist < min_dist) {
+      double candidateDist = comapreResult.first;
+      float candidateYaw = comapreResult.second;
+      if (candidateDist < minDist) {
         loopKeyPre = loopCandidateIndex[i];
-        min_dist = candidate_dist;
+        minDist = candidateDist;
+        minAngle = candidateYaw;
       }
     }
 
     if (loopKeyPre == -1) /* No loop found */
       return;
+
+    // Scan Context 距离太弱说明不是可靠的历史回访，直接放弃
+    if (!std::isfinite(minDist) || minDist > scDistanceThreshold) {
+      std::cout << "scan context candidate rejected, distance: " << minDist
+                << " > " << scDistanceThreshold << std::endl;
+      return;
+    }
 
     float loopCurPoseX = cloudKeyPoses3D->points[loopKeyCur].x;
     float loopCurPoseY = cloudKeyPoses3D->points[loopKeyCur].y;
@@ -659,7 +784,8 @@ class mapOptimization : public ParamServer {
     float distanceLoop = sqrt(pow(loopCurPoseX - loopPrePoseX, 2) +
                               pow(loopCurPoseY - loopPrePoseY, 2) +
                               pow(loopCurPoseZ - loopPrePoseZ, 2));
-    if (distanceLoop > historyKeyframeSearchRadius) {
+
+    if (distanceLoop > rectHistoryKeyframeSearchRadius) {
       return;
     }
 
@@ -671,52 +797,43 @@ class mapOptimization : public ParamServer {
         new pcl::PointCloud<PointType>());
     pcl::PointCloud<PointType>::Ptr prevKeyframeCloud(
         new pcl::PointCloud<PointType>());
-    {
-      // loopFindNearKeyframes(cureKeyframeCloud, loopKeyCur, 0);
-      loopFindNearKeyframes(cureKeyframeCloud, loopKeyCur,
-                            historyKeyframeSearchNum, false);
-      loopFindNearKeyframes(prevKeyframeCloud, loopKeyPre,
-                            historyKeyframeSearchNum, true);
-      if (cureKeyframeCloud->size() < 500 || prevKeyframeCloud->size() < 1000)
-        return;
-      if (pubHistoryKeyFrames.getNumSubscribers() != 0)
-        publishCloud(pubHistoryKeyFrames, prevKeyframeCloud, timeLaserInfoStamp,
-                     mapFrame);
+
+    loopFindNearKeyframesDownResolution(cureKeyframeCloud, loopKeyCur,
+                                        historyKeyframeSearchNum, false);
+    loopFindNearKeyframesDownResolution(prevKeyframeCloud, loopKeyPre,
+                                        historyKeyframeSearchNum, true);
+
+    if (cureKeyframeCloud->size() < 500 || prevKeyframeCloud->size() < 1000) {
+      return;
     }
-    pcl::PointCloud<pcl::PointXYZ>::Ptr pcl_src_cloud(
-        new pcl::PointCloud<pcl::PointXYZ>);
-    for (size_t i = 0; i < (*cureKeyframeCloud).size(); ++i) {
-      pcl::PointXYZ pointxyz;
-      pointxyz.x = (*cureKeyframeCloud)[i].x;
-      pointxyz.y = (*cureKeyframeCloud)[i].y;
-      pointxyz.z = (*cureKeyframeCloud)[i].z;
-      (*pcl_src_cloud).push_back(pointxyz);
+    if (pubHistoryKeyFrames.getNumSubscribers() != 0) {
+      //发布之前帧
+      publishCloud(pubHistoryKeyFrames, prevKeyframeCloud, timeLaserInfoStamp,
+                   mapFrame);
     }
-    pcl::PointCloud<pcl::PointXYZ>::Ptr pcl_tgt_cloud(
-        new pcl::PointCloud<pcl::PointXYZ>);
-    for (size_t i = 0; i < (*prevKeyframeCloud).size(); ++i) {
-      pcl::PointXYZ pointxyz;
-      pointxyz.x = (*prevKeyframeCloud)[i].x;
-      pointxyz.y = (*prevKeyframeCloud)[i].y;
-      pointxyz.z = (*prevKeyframeCloud)[i].z;
-      (*pcl_tgt_cloud).push_back(pointxyz);
-    }
-    vector<int> indices_nan_pcl_src_cloud;
-    vector<int> indices_nan_pcl_tgt_cloud;
-    pcl::removeNaNFromPointCloud(*pcl_src_cloud, *pcl_src_cloud,
-                                 indices_nan_pcl_src_cloud);
-    pcl::removeNaNFromPointCloud(*pcl_tgt_cloud, *pcl_tgt_cloud,
-                                 indices_nan_pcl_tgt_cloud);
-    pcl::PointCloud<pcl::PointXYZ>::Ptr pcl_src_cloud_downsample(
-        new pcl::PointCloud<pcl::PointXYZ>);
-    pcl::PointCloud<pcl::PointXYZ>::Ptr pcl_tgt_cloud_downsample(
-        new pcl::PointCloud<pcl::PointXYZ>);
-    voxelFilter(pcl_src_cloud, pcl_src_cloud_downsample, voxel_grid_size);
-    voxelFilter(pcl_tgt_cloud, pcl_tgt_cloud_downsample, voxel_grid_size);
+
+    //计算预期变化矩阵：Scan Context 现在用传感器系描述子，minAngle 表示
+    //当前帧相对历史帧的传感器朝向差。由此估计当前帧在世界系下的真实朝向
+    //R_cur_true = R_pre * Rz(-minAngle)，ICP 需要的是世界系修正量
+    //R_guess = R_cur_true * R_cur^T；位置先验取候选关键帧位置。
+    Eigen::Matrix3f R_cur =
+        pclPointToAffine3f(copy_cloudKeyPoses6D->points[loopKeyCur]).rotation();
+    Eigen::Matrix3f R_pre =
+        pclPointToAffine3f(copy_cloudKeyPoses6D->points[loopKeyPre]).rotation();
+    Eigen::Matrix3f initialRotation =
+        R_pre *
+        Eigen::AngleAxisf(-minAngle, Eigen::Vector3f::UnitZ())
+            .toRotationMatrix() *
+        R_cur.transpose();
+    Eigen::Matrix4f alignPoseGuess = Eigen::Matrix4f::Identity();
+    const Eigen::Vector3f curPos(loopCurPoseX, loopCurPoseY, loopCurPoseZ);
+    const Eigen::Vector3f prePos(loopPrePoseX, loopPrePoseY, loopPrePoseZ);
+    alignPoseGuess.block<3, 3>(0, 0) = initialRotation;
+    alignPoseGuess.block<3, 1>(0, 3) = prePos - initialRotation * curPos;
 
     // ICP Settings
     static pcl::IterativeClosestPoint<PointType, PointType> icp;
-    icp.setMaxCorrespondenceDistance(historyKeyframeSearchRadius * 2);
+    icp.setMaxCorrespondenceDistance(registrationCorrespondenceDistance);
     icp.setMaximumIterations(100);
     icp.setTransformationEpsilon(1e-6);
     icp.setEuclideanFitnessEpsilon(1e-6);
@@ -725,9 +842,9 @@ class mapOptimization : public ParamServer {
     // Align clouds
     icp.setInputSource(cureKeyframeCloud);
     icp.setInputTarget(prevKeyframeCloud);
-    pcl::PointCloud<PointType>::Ptr unused_result(
+    pcl::PointCloud<PointType>::Ptr icpAlignCloud(
         new pcl::PointCloud<PointType>());
-    icp.align(*unused_result);
+    icp.align(*icpAlignCloud, alignPoseGuess);
 
     clock_t end_loop_time = clock();
     std::cout << "loop time: "
@@ -739,30 +856,20 @@ class mapOptimization : public ParamServer {
               << icp.getFitnessScore() << std::endl;
 
     if (icp.hasConverged() == false ||
-        icp.getFitnessScore() > historyKeyframeFitnessScore)
+        icp.getFitnessScore() > historyKeyframeFitnessScore) {
       return;
+    }
 
     // publish corrected cloud
     if (pubIcpKeyFrames.getNumSubscribers() != 0) {
-      pcl::PointCloud<PointType>::Ptr closed_cloud(
+      //发布当前帧
+      pcl::PointCloud<PointType>::Ptr cureKeyframeCloudAlign(
           new pcl::PointCloud<PointType>());
-      pcl::transformPointCloud(*cureKeyframeCloud, *closed_cloud,
+      pcl::transformPointCloud(*cureKeyframeCloud, *cureKeyframeCloudAlign,
                                icp.getFinalTransformation());
-      publishCloud(pubIcpKeyFrames, closed_cloud, timeLaserInfoStamp, mapFrame);
+      publishCloud(pubIcpKeyFrames, cureKeyframeCloudAlign, timeLaserInfoStamp,
+                   mapFrame);
     }
-
-    pcl::PointCloud<PointType>::Ptr KeyframeCloudSave(
-        new pcl::PointCloud<PointType>());
-    pcl::transformPointCloud(*cureKeyframeCloud, *KeyframeCloudSave,
-                             icp.getFinalTransformation());
-    (*KeyframeCloudSave) += (*prevKeyframeCloud);
-
-    // std::string pcdName =
-    //     "/home/lenovo/CodeFiles/58Robot/srcMapping3D/src/sam_back_end/"
-    //     "pcd/" +
-    //     std::to_string(loopKeyCur) + "_" + std::to_string(loopKeyPre) +
-    //     ".pcd";
-    // pcl::io::savePCDFileBinary(pcdName, *KeyframeCloudSave);
 
     // Get pose transformation
     float x, y, z, roll, pitch, yaw;
@@ -787,6 +894,8 @@ class mapOptimization : public ParamServer {
     noiseModel::Diagonal::shared_ptr constraintNoise =
         noiseModel::Diagonal::Variances(Vector6);
 
+    timePreviousLoop = timeExecuteLoop;
+
     // Add pose constraint
     mtx.lock();
     loopIndexQueue.push_back(make_pair(loopKeyCur, loopKeyPre));
@@ -798,8 +907,8 @@ class mapOptimization : public ParamServer {
     loopIndexContainer[loopKeyCur] = loopKeyPre;
   }
 
-  bool detectLoopClosureDistanceCandidate(
-      std::vector<int> &loopCandidateIndex) {
+  bool detectLoopClosureCandidate(std::vector<int> &loopCandidateIndex,
+                                  float &SearchRadius) {
     int loopKeyCur = copy_cloudKeyPoses3D->size() - 1;
 
     // check loop constraint added before
@@ -810,9 +919,9 @@ class mapOptimization : public ParamServer {
     std::vector<int> pointSearchIndLoop;
     std::vector<float> pointSearchSqDisLoop;
     kdtreeHistoryKeyPoses->setInputCloud(copy_cloudKeyPoses3D);
-    kdtreeHistoryKeyPoses->radiusSearch(
-        copy_cloudKeyPoses3D->back(), historyKeyframeSearchRadius,
-        pointSearchIndLoop, pointSearchSqDisLoop, 0);
+    kdtreeHistoryKeyPoses->radiusSearch(copy_cloudKeyPoses3D->back(),
+                                        SearchRadius, pointSearchIndLoop,
+                                        pointSearchSqDisLoop, 0);
 
     for (int i = 0; i < (int)pointSearchIndLoop.size(); ++i) {
       int id = pointSearchIndLoop[i];
@@ -827,7 +936,8 @@ class mapOptimization : public ParamServer {
     return true;
   }
 
-  bool detectLoopClosureDistance(int *latestID, int *closestID) {
+  bool detectLoopClosureDistance(int *latestID, int *closestID,
+                                 float &SearchRadius) {
     int loopKeyCur = copy_cloudKeyPoses3D->size() - 1;
     int loopKeyPre = -1;
 
@@ -839,9 +949,9 @@ class mapOptimization : public ParamServer {
     std::vector<int> pointSearchIndLoop;
     std::vector<float> pointSearchSqDisLoop;
     kdtreeHistoryKeyPoses->setInputCloud(copy_cloudKeyPoses3D);
-    kdtreeHistoryKeyPoses->radiusSearch(
-        copy_cloudKeyPoses3D->back(), historyKeyframeSearchRadius,
-        pointSearchIndLoop, pointSearchSqDisLoop, 0);
+    kdtreeHistoryKeyPoses->radiusSearch(copy_cloudKeyPoses3D->back(),
+                                        SearchRadius, pointSearchIndLoop,
+                                        pointSearchSqDisLoop, 0);
 
     for (int i = 0; i < (int)pointSearchIndLoop.size(); ++i) {
       int id = pointSearchIndLoop[i];
@@ -908,8 +1018,9 @@ class mapOptimization : public ParamServer {
     return true;
   }
 
-  void loopFindNearKeyframes(pcl::PointCloud<PointType>::Ptr &nearKeyframes,
-                             const int &key, const int &searchNum, bool type) {
+  void loopFindNearKeyframesDownResolution(
+      pcl::PointCloud<PointType>::Ptr &nearKeyframes, const int &key,
+      const int &searchNum, bool type) {
     // extract near keyframes
     nearKeyframes->clear();
     int cloudSize = copy_cloudKeyPoses6D->size();
@@ -933,12 +1044,41 @@ class mapOptimization : public ParamServer {
 
     if (nearKeyframes->empty()) return;
 
-    // downsample near keyframes
-    pcl::PointCloud<PointType>::Ptr cloud_temp(
+    pcl::PointCloud<PointType>::Ptr nearKeyframesFilter(
         new pcl::PointCloud<PointType>());
     downSizeFilterICP.setInputCloud(nearKeyframes);
-    downSizeFilterICP.filter(*cloud_temp);
-    *nearKeyframes = *cloud_temp;
+    downSizeFilterICP.filter(*nearKeyframesFilter);
+    pcl::PointCloud<PointType>::Ptr nearKeyframesFilterRemoveNaN(
+        new pcl::PointCloud<PointType>());
+    vector<int> indicesNanNearKeyframesFilter;
+    pcl::removeNaNFromPointCloud(*nearKeyframesFilter,
+                                 *nearKeyframesFilterRemoveNaN,
+                                 indicesNanNearKeyframesFilter);
+
+    (*nearKeyframes) = (*nearKeyframesFilterRemoveNaN);
+  }
+
+  void loopFindNearKeyframesFullResolution(
+      pcl::PointCloud<PointType>::Ptr &nearKeyframes, const int &key,
+      const int &searchNum, bool type) {
+    // extract near keyframes
+    nearKeyframes->clear();
+    int cloudSize = cloudKeyPoses6D->size();
+    if (type == true) {
+      for (int i = -searchNum; i <= searchNum; ++i) {
+        int keyNear = key + i;
+        if (keyNear < 0 || keyNear >= cloudSize) continue;
+        *nearKeyframes += *transformPointCloud(
+            rawCloudKeyFrames[keyNear], &cloudKeyPoses6D->points[keyNear]);
+      }
+    } else {
+      for (int i = -searchNum; i <= 0; ++i) {
+        int keyNear = key + i;
+        if (keyNear < 0 || keyNear >= cloudSize) continue;
+        *nearKeyframes += *transformPointCloud(
+            rawCloudKeyFrames[keyNear], &cloudKeyPoses6D->points[keyNear]);
+      }
+    }
   }
 
   void visualizeLoopClosure() {
@@ -1009,14 +1149,12 @@ class mapOptimization : public ParamServer {
   bool saveFrame() {
     if (cloudKeyPoses3D->points.empty()) return true;
 
-    if (sensor == SensorType::LIVOX) {
-      if (timeLaserInfoCur - cloudKeyPoses6D->back().time > 1.0) return true;
-    }
+    if (timeLaserInfoCur - cloudKeyPoses6D->back().time > 1.0) return true;
 
     Eigen::Affine3f transStart = pclPointToAffine3f(cloudKeyPoses6D->back());
     Eigen::Affine3f transFinal = pcl::getTransformation(
-        transformTobeMapped[3], transformTobeMapped[4], transformTobeMapped[5],
-        transformTobeMapped[0], transformTobeMapped[1], transformTobeMapped[2]);
+        poseTobeMapped[3], poseTobeMapped[4], poseTobeMapped[5],
+        poseTobeMapped[0], poseTobeMapped[1], poseTobeMapped[2]);
     Eigen::Affine3f transBetween = transStart.inverse() * transFinal;
     float x, y, z, roll, pitch, yaw;
     pcl::getTranslationAndEulerAngles(transBetween, x, y, z, roll, pitch, yaw);
@@ -1036,17 +1174,17 @@ class mapOptimization : public ParamServer {
           noiseModel::Diagonal::Variances(
               (gtsam::Vector(6) << 1e-2, 1e-2, M_PI * M_PI, 1e8, 1e8, 1e8)
                   .finished());  // rad*rad, meter*meter
-      gtSAMgraph.add(PriorFactor<Pose3>(0, trans2gtsamPose(transformTobeMapped),
-                                        priorNoise));
-      initialEstimate.insert(0, trans2gtsamPose(transformTobeMapped));
+      gtSAMgraph.add(
+          PriorFactor<Pose3>(0, trans2gtsamPose(poseTobeMapped), priorNoise));
+      initialEstimate.insert(0, trans2gtsamPose(poseTobeMapped));
     } else {
       noiseModel::Diagonal::shared_ptr odometryNoise =
           noiseModel::Diagonal::Variances(
               (gtsam::Vector(6) << 1e-6, 1e-6, 1e-6, 1e-4, 1e-4, 1e-4)
                   .finished());
       gtsam::Pose3 poseFrom =
-          pclPointTogtsamPose3(cloudKeyOdom6D->points.back());
-      gtsam::Pose3 poseTo = trans2gtsamPose(transformTobeMapped);
+          pclPointTogtsamPose3(cloudKeyPoses6D->points.back());
+      gtsam::Pose3 poseTo = trans2gtsamPose(poseTobeMapped);
       gtSAMgraph.add(BetweenFactor<Pose3>(
           cloudKeyPoses3D->size() - 1, cloudKeyPoses3D->size(),
           poseFrom.between(poseTo), odometryNoise));
@@ -1096,7 +1234,7 @@ class mapOptimization : public ParamServer {
         float gps_y = thisGPS.pose.pose.position.y;
         float gps_z = thisGPS.pose.pose.position.z;
         if (!useGpsElevation) {
-          gps_z = transformTobeMapped[5];
+          gps_z = poseTobeMapped[5];
           noise_z = 0.01;
         }
 
@@ -1155,24 +1293,22 @@ class mapOptimization : public ParamServer {
     addOdomFactor();
 
     PointTypePose thisOdom6D;
-    thisOdom6D.x = transformTobeMapped[3];
-    thisOdom6D.y = transformTobeMapped[4];
-    thisOdom6D.z = transformTobeMapped[5];
-    thisOdom6D.intensity = cloudKeyOdom6D->size();  // this can be used as index
-    thisOdom6D.roll = transformTobeMapped[0];
-    thisOdom6D.pitch = transformTobeMapped[1];
-    thisOdom6D.yaw = transformTobeMapped[2];
+    thisOdom6D.x = odomTobeMapped[3];
+    thisOdom6D.y = odomTobeMapped[4];
+    thisOdom6D.z = odomTobeMapped[5];
+    thisOdom6D.intensity =
+        cloudKeyOdoms6D->size();  // this can be used as index
+    thisOdom6D.roll = odomTobeMapped[0];
+    thisOdom6D.pitch = odomTobeMapped[1];
+    thisOdom6D.yaw = odomTobeMapped[2];
     thisOdom6D.time = timeLaserInfoCur;
-    cloudKeyOdom6D->push_back(thisOdom6D);
+    cloudKeyOdoms6D->push_back(thisOdom6D);
 
     // gps factor
     addGPSFactor();
 
     // loop factor
     addLoopFactor();
-
-    // cout << "****************************************************" << endl;
-    // gtSAMgraph.print("GTSAM Graph:\n");
 
     // update iSAM
     isam->update(gtSAMgraph, initialEstimate);
@@ -1197,8 +1333,6 @@ class mapOptimization : public ParamServer {
     isamCurrentEstimate = isam->calculateEstimate();
     latestEstimate =
         isamCurrentEstimate.at<Pose3>(isamCurrentEstimate.size() - 1);
-    // cout << "****************************************************" << endl;
-    // isamCurrentEstimate.print("Current estimate: ");
 
     thisPose3D.x = latestEstimate.translation().x();
     thisPose3D.y = latestEstimate.translation().y();
@@ -1217,19 +1351,15 @@ class mapOptimization : public ParamServer {
     thisPose6D.time = timeLaserInfoCur;
     cloudKeyPoses6D->push_back(thisPose6D);
 
-    // cout << "****************************************************" << endl;
-    // cout << "Pose covariance:" << endl;
-    // cout << isam->marginalCovariance(isamCurrentEstimate.size()-1) << endl <<
-    // endl;
     poseCovariance = isam->marginalCovariance(isamCurrentEstimate.size() - 1);
 
     // save updated transform
-    transformTobeMapped[0] = latestEstimate.rotation().roll();
-    transformTobeMapped[1] = latestEstimate.rotation().pitch();
-    transformTobeMapped[2] = latestEstimate.rotation().yaw();
-    transformTobeMapped[3] = latestEstimate.translation().x();
-    transformTobeMapped[4] = latestEstimate.translation().y();
-    transformTobeMapped[5] = latestEstimate.translation().z();
+    poseTobeMapped[0] = latestEstimate.rotation().roll();
+    poseTobeMapped[1] = latestEstimate.rotation().pitch();
+    poseTobeMapped[2] = latestEstimate.rotation().yaw();
+    poseTobeMapped[3] = latestEstimate.translation().x();
+    poseTobeMapped[4] = latestEstimate.translation().y();
+    poseTobeMapped[5] = latestEstimate.translation().z();
 
     // save all the received edge and surf points
     pcl::PointCloud<PointType>::Ptr thisFullKeyFrame(
@@ -1243,25 +1373,34 @@ class mapOptimization : public ParamServer {
         new pcl::PointCloud<PointType>());
     pcl::copyPointCloud(*laserCloudFullLast, *thisRawKeyFrame);
 
+    // save key frame cloud，no downsample
     rawCloudKeyFrames.push_back(thisRawKeyFrame);
 
-    const SCInputType sc_input_type =
-        SCInputType::SINGLE_SCAN_FULL;  // change this
-
-    if (sc_input_type == SCInputType::SINGLE_SCAN_FULL) {
-      pcl::PointCloud<PointType>::Ptr thisRawCloudKeyFrame(
+    if (scantextType == SCInputType::SINGLE_SCAN_FULL) {
+      pcl::PointCloud<PointType>::Ptr thisRawKeyFrameCopy(
           new pcl::PointCloud<PointType>());
-      pcl::copyPointCloud(*thisFullKeyFrame, *thisRawCloudKeyFrame);
-      scManager.makeAndSaveScancontextAndKeys(*thisRawCloudKeyFrame);
-    } else if (sc_input_type == SCInputType::SINGLE_SCAN_FEAT) {
-      scManager.makeAndSaveScancontextAndKeys(*thisFullKeyFrame);
-    } else if (sc_input_type == SCInputType::MULTI_SCAN_FEAT) {
+      pcl::copyPointCloud(*thisRawKeyFrame, *thisRawKeyFrameCopy);
+      scManager.makeAndSaveScancontextAndKeys(*thisRawKeyFrameCopy);
+    } else if (scantextType == SCInputType::SINGLE_SCAN_FEAT) {
+      pcl::PointCloud<PointType>::Ptr thisFullKeyFrameCopy(
+          new pcl::PointCloud<PointType>());
+      pcl::copyPointCloud(*thisFullKeyFrame, *thisFullKeyFrameCopy);
+      scManager.makeAndSaveScancontextAndKeys(*thisFullKeyFrameCopy);
+    } else if (scantextType == SCInputType::MULTI_SCAN_FEAT) {
       pcl::PointCloud<PointType>::Ptr multiKeyFrameFeatureCloud(
           new pcl::PointCloud<PointType>());
-      loopFindNearKeyframes(multiKeyFrameFeatureCloud,
-                            cloudKeyPoses6D->size() - 1,
-                            historyKeyframeSearchNum, false);
-      scManager.makeAndSaveScancontextAndKeys(*multiKeyFrameFeatureCloud);
+      loopFindNearKeyframesFullResolution(multiKeyFrameFeatureCloud,
+                                          cloudKeyPoses6D->size() - 1,
+                                          historyKeyframeSearchNum, false);
+      // Scan Context 需要以传感器为中心的坐标（平移不变），
+      // 把世界系多帧子图变换回当前关键帧的传感器系
+      Eigen::Affine3f currentPose = pclPointToAffine3f(thisPose6D);
+      Eigen::Affine3f currentPoseInv = currentPose.inverse();
+      pcl::PointCloud<PointType>::Ptr localKeyFrameCloud(
+          new pcl::PointCloud<PointType>());
+      pcl::transformPointCloud(*multiKeyFrameFeatureCloud, *localKeyFrameCloud,
+                               currentPoseInv);
+      scManager.makeAndSaveScancontextAndKeys(*localKeyFrameCloud);
     }
 
     // save path for visualization
@@ -1325,13 +1464,12 @@ class mapOptimization : public ParamServer {
     nav_msgs::Odometry laserOdometryROS;
     laserOdometryROS.header.stamp = timeLaserInfoStamp;
     laserOdometryROS.header.frame_id = mapFrame;
-    laserOdometryROS.pose.pose.position.x = transformTobeMapped[3];
-    laserOdometryROS.pose.pose.position.y = transformTobeMapped[4];
-    laserOdometryROS.pose.pose.position.z = transformTobeMapped[5];
+    laserOdometryROS.pose.pose.position.x = poseTobeMapped[3];
+    laserOdometryROS.pose.pose.position.y = poseTobeMapped[4];
+    laserOdometryROS.pose.pose.position.z = poseTobeMapped[5];
     laserOdometryROS.pose.pose.orientation =
-        tf::createQuaternionMsgFromRollPitchYaw(transformTobeMapped[0],
-                                                transformTobeMapped[1],
-                                                transformTobeMapped[2]);
+        tf::createQuaternionMsgFromRollPitchYaw(
+            poseTobeMapped[0], poseTobeMapped[1], poseTobeMapped[2]);
     pubLaserOdometryGlobal.publish(laserOdometryROS);
   }
 
@@ -1343,7 +1481,7 @@ class mapOptimization : public ParamServer {
     if (pubRecentKeyFrame.getNumSubscribers() != 0) {
       pcl::PointCloud<PointType>::Ptr cloudOut(
           new pcl::PointCloud<PointType>());
-      PointTypePose thisPose6D = trans2PointTypePose(transformTobeMapped);
+      PointTypePose thisPose6D = trans2PointTypePose(poseTobeMapped);
       *cloudOut += *transformPointCloud(laserCloudFullLastDS, &thisPose6D);
       publishCloud(pubRecentKeyFrame, cloudOut, timeLaserInfoStamp, mapFrame);
     }

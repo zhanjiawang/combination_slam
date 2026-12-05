@@ -1,5 +1,5 @@
 #! /bin/bash
-PROGRAM_PATH="$HOME/GitFiles/OpenSource/combination_slam"
+PROGRAM_PATH="$HOME/CodeFiles/combination_slam"
 
 # #plane_localization定位器
 # gnome-terminal --tab -- bash -c "source $PROGRAM_PATH/devel/setup.bash; roslaunch plane_localization start_construct.launch; exec bash"

@@ -20,10 +20,10 @@ sam_back_end:
   
   # Export settings
   savePCD: true                              # https://github.com/TixiaoShan/LIO-SAM/issues/3
-  savePCDDirectory: "jia_de_wei"        # in your home folder, starts and ends with "/". Warning: the code deletes "LOAM" folder then recreates it. See "mapOptimization" for implementation
+  savePCDDirectory: "scene"        # in your home folder, starts and ends with "/". Warning: the code deletes "LOAM" folder then recreates it. See "mapOptimization" for implementation
 
-  # Sensor Settings
-  sensor: livox  
+  # Scantext Settings
+  scantextType: multi_feat                       # single_full, single_feat, multi_feat
 
   # IMU Settings
   imuAccNoise: 3.9939570888238808e-03
@@ -46,6 +46,7 @@ sam_back_end:
   odometrySurfLeafSize: 0.4                     # default: 0.4 - outdoor, 0.2 - indoor
   mappingCornerLeafSize: 0.2                    # default: 0.2 - outdoor, 0.1 - indoor
   mappingSurfLeafSize: 0.4                      # default: 0.4 - outdoor, 0.2 - indoor
+  loopingSurfLeafSize: 0.4                      # default: 0.4 - outdoor, 0.2 - indoor
 
   # robot motion constraint (in case you are using a 2D robot)
   z_tollerance: 1000                            # meters
@@ -56,7 +57,7 @@ sam_back_end:
   mappingProcessInterval: 0.5                  # seconds, regulate mapping frequency
 
   # Surrounding map
-  surroundingkeyframeAddingDistThreshold: 1.0   # meters, regulate keyframe adding threshold
+  surroundingkeyframeAddingDistThreshold: 0.5   # meters, regulate keyframe adding threshold
   surroundingkeyframeAddingAngleThreshold: 0.2  # radians, regulate keyframe adding threshold
   surroundingKeyframeDensity: 2.0               # meters, downsample surrounding keyframe poses   
   surroundingKeyframeSearchRadius: 50.0         # meters, within n meters scan-to-map optimization (when loop closure disabled)
@@ -65,10 +66,13 @@ sam_back_end:
   loopClosureEnableFlag: true
   loopClosureFrequency: 1.0                     # Hz, regulate loop closure constraint add frequency
   surroundingKeyframeSize: 50                   # submap size (when loop closure enabled)
-  historyKeyframeSearchRadius: 25.0             # meters, key frame that is within n meters from current pose will be considerd for loop closure
-  historyKeyframeSearchTimeDiff: 150.0           # seconds, key frame that is n seconds older will be considered for loop closure
-  historyKeyframeSearchNum: 10                  # number of hostory key frames will be fused into a submap for loop closure
-  historyKeyframeFitnessScore: 1.0              # icp threshold, the smaller the better alignment
+  historyKeyframeSearchRadius: 1.0             # meters, key frame that is within n meters from current pose will be considerd for loop closure
+  historyKeyframeSearchTimeDiff: 60.0           # seconds, key frame that is n seconds older will be considered for loop closure
+  errorTimeGrowthCoefficient: 0.04              # Error time growth coefficient, how many meters will the position error increase in 1 second
+  historyKeyframeSearchNum: 3                  # number of hostory key frames will be fused into a submap for loop closure
+  registrationCorrespondenceDistance: 0.4       # registration correspondence point distance
+  scDistanceThreshold: 0.3                      # scan context distance threshold, reject weak candidates
+  historyKeyframeFitnessScore: 0.5             # icp threshold, the smaller the better alignment
 
   # Visualization
   globalMapVisualizationSearchRadius: 1000.0    # meters, global map visualization radius

@@ -100,6 +100,8 @@ struct Serializer<std::unordered_map<K, V>> {
 #include <vector>
 
 #include "GeographicLib/LocalCartesian.hpp"
+#include "geometry_msgs/Pose.h"
+#include "geometry_msgs/Quaternion.h"
 #include "geometry_msgs/QuaternionStamped.h"
 #include "sensor_msgs/NavSatFix.h"
 
@@ -114,7 +116,8 @@ typedef message_filters::sync_policies::ApproximateTime<
     sensor_msgs::NavSatFix, geometry_msgs::QuaternionStamped>
     syncFixHeadingPol;
 
-enum class SensorType { VELODYNE, OUSTER, LIVOX };
+// giseop
+enum class SCInputType { SINGLE_SCAN_FULL, SINGLE_SCAN_FEAT, MULTI_SCAN_FEAT };
 
 class ParamServer {
  public:
@@ -148,7 +151,8 @@ class ParamServer {
   bool savePCD;
   string savePCDDirectory;
 
-  SensorType sensor;
+  // Scantext Settings
+  SCInputType scantextType;
 
   // IMU
   float imuAccNoise;
@@ -169,6 +173,7 @@ class ParamServer {
   float odometrySurfLeafSize;
   float mappingCornerLeafSize;
   float mappingSurfLeafSize;
+  float loopingSurfLeafSize;
 
   float z_tollerance;
   float rotation_tollerance;
@@ -189,7 +194,10 @@ class ParamServer {
   int surroundingKeyframeSize;
   float historyKeyframeSearchRadius;
   float historyKeyframeSearchTimeDiff;
+  float errorTimeGrowthCoefficient;
   int historyKeyframeSearchNum;
+  float registrationCorrespondenceDistance;
+  float scDistanceThreshold;
   float historyKeyframeFitnessScore;
 
   // global map visualization radius
@@ -222,20 +230,21 @@ class ParamServer {
     nh.param<std::string>("sam_back_end/savePCDDirectory", savePCDDirectory,
                           "scene");
 
-    std::string sensorStr;
-    nh.param<std::string>("sam_back_end/sensor", sensorStr, "");
-    if (sensorStr == "velodyne") {
-      sensor = SensorType::VELODYNE;
-    } else if (sensorStr == "ouster") {
-      sensor = SensorType::OUSTER;
-    } else if (sensorStr == "livox") {
-      sensor = SensorType::LIVOX;
+    std::string scantextTypeString;
+    nh.param<std::string>("sam_back_end/scantextType", scantextTypeString, "");
+    if (scantextTypeString == "single_full") {
+      scantextType = SCInputType::SINGLE_SCAN_FULL;
+    } else if (scantextTypeString == "single_feat") {
+      scantextType = SCInputType::SINGLE_SCAN_FEAT;
+    } else if (scantextTypeString == "multi_feat") {
+      scantextType = SCInputType::MULTI_SCAN_FEAT;
     } else {
       ROS_ERROR_STREAM(
-          "Invalid sensor type (must be either 'velodyne' or 'ouster' or "
-          "'livox'): "
-          << sensorStr);
-      ros::shutdown();
+          "Invalid SCInputType (must be either 'single_full' or 'single_full' "
+          "or 'multi_feat'): "
+          << scantextTypeString
+          << " ,set to default single_full");
+      scantextType = SCInputType::SINGLE_SCAN_FULL;
     }
 
     nh.param<float>("sam_back_end/imuAccNoise", imuAccNoise, 0.01);
@@ -263,6 +272,8 @@ class ParamServer {
     nh.param<float>("sam_back_end/mappingCornerLeafSize", mappingCornerLeafSize,
                     0.2);
     nh.param<float>("sam_back_end/mappingSurfLeafSize", mappingSurfLeafSize,
+                    0.2);
+    nh.param<float>("sam_back_end/loopingSurfLeafSize", loopingSurfLeafSize,
                     0.2);
 
     nh.param<float>("sam_back_end/z_tollerance", z_tollerance, FLT_MAX);
@@ -292,8 +303,14 @@ class ParamServer {
                     historyKeyframeSearchRadius, 10.0);
     nh.param<float>("sam_back_end/historyKeyframeSearchTimeDiff",
                     historyKeyframeSearchTimeDiff, 30.0);
+    nh.param<float>("sam_back_end/errorTimeGrowthCoefficient",
+                    errorTimeGrowthCoefficient, 0.01);
     nh.param<int>("sam_back_end/historyKeyframeSearchNum",
                   historyKeyframeSearchNum, 25);
+    nh.param<float>("sam_back_end/registrationCorrespondenceDistance",
+                    registrationCorrespondenceDistance, 0.3);
+    nh.param<float>("sam_back_end/scDistanceThreshold",
+                    scDistanceThreshold, 0.3);
     nh.param<float>("sam_back_end/historyKeyframeFitnessScore",
                     historyKeyframeFitnessScore, 0.3);
 

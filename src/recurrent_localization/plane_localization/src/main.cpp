@@ -65,6 +65,7 @@ std::string work_mode_;
 std::string program_path_;
 std::string localization_mode_;
 int cache_size_;
+float filter_leaf_size_;
 int localization_fps_;
 std::string relative_path_;
 float lidar_max_range_;
@@ -83,12 +84,15 @@ float ndt_residual_outlier_threshold_;
 int ndt_constraint_number_threshold_;
 float ndt_convergence_condition_threshold_;
 
-std::shared_ptr<message_filters::Synchronizer<SyncPosedPointCloudPol>>
-    sync_posed_point_cloud_ = nullptr;
+// 注意：Subscriber 必须声明在对应 Synchronizer 之前。
+// C++ 全局变量按声明逆序析构，Synchronizer 需要先于 Subscriber 析构，
+// 否则 disconnectAll() 会访问已析构 Subscriber 的 boost::mutex。
 std::shared_ptr<message_filters::Subscriber<nav_msgs::Odometry>>
     sub_front_end_odom_ = nullptr;
 std::shared_ptr<message_filters::Subscriber<sensor_msgs::PointCloud2>>
     sub_front_end_cloud_ = nullptr;
+std::shared_ptr<message_filters::Synchronizer<SyncPosedPointCloudPol>>
+    sync_posed_point_cloud_ = nullptr;
 
 ros::Subscriber sub_lidar_cloud_;
 ros::Subscriber sub_plane_global_localization_;
@@ -138,6 +142,8 @@ void ReadParam(ros::NodeHandle &nh) {
   std::cout << "localization_mode: " << localization_mode_ << std::endl;
   nh.param<int>("plane_localization/cache_size", cache_size_, 10);
   std::cout << "cache_size: " << cache_size_ << std::endl;
+  nh.param<float>("plane_localization/filter_leaf_size", filter_leaf_size_, 0.5);
+  std::cout << "filter_leaf_size: " << filter_leaf_size_ << std::endl;
   nh.param<int>("plane_localization/localization_fps", localization_fps_, 10);
   std::cout << "localization_fps: " << localization_fps_ << std::endl;
   nh.param<float>("plane_localization/lidar_max_range", lidar_max_range_, 50.0);
@@ -230,16 +236,17 @@ void ReadPose(std::string &path, float &range) {
   if (pose_file.is_open()) {
     std::string line;
     while (getline(pose_file, line)) {
-      if (line.length() > 6) {
+      if (line.length() > 8) {
+        int index;
         float x;
         float y;
         float z;
-        float qw;
         float qx;
         float qy;
         float qz;
+        float qw;
         std::stringstream string_stream(line);
-        string_stream >> x >> y >> z >> qw >> qx >> qy >> qz;
+        string_stream >>index>> x >> y >> z >> qx >> qy >> qz >> qw;
         Eigen::Quaternionf rotation_quaternion;
         rotation_quaternion.w() = qw;
         rotation_quaternion.x() = qx;
@@ -1356,7 +1363,7 @@ void ViewMapPoints() {
 
   for (int i = 0; i < pose_matrix_vector_.size(); i++) {
     std::string scan_name = program_path_ + "/data/" + relative_path_ +
-                            "/pcd/" + std::to_string(i) + ".pcd";
+                            "/Scans/" + std::to_string(i) + ".pcd";
     pcl::PointCloud<pcl::PointXYZ>::Ptr point_cloud(
         new pcl::PointCloud<pcl::PointXYZ>);
     if (pcl::io::loadPCDFile<pcl::PointXYZ>(scan_name, *point_cloud) == -1) {
@@ -1368,7 +1375,7 @@ void ViewMapPoints() {
         new pcl::PointCloud<pcl::PointXYZ>);
     pcl::VoxelGrid<pcl::PointXYZ> voxel_grid;
     voxel_grid.setInputCloud(point_cloud);
-    voxel_grid.setLeafSize(0.5, 0.5, 0.5);
+    voxel_grid.setLeafSize(filter_leaf_size_, filter_leaf_size_, filter_leaf_size_);
     voxel_grid.filter(*point_cloud_filtered);
 
     pcl::PointCloud<pcl::PointXYZ>::Ptr point_cloud_transformed(
@@ -1460,7 +1467,7 @@ void LidarLocalization() {
           new pcl::PointCloud<pcl::PointXYZ>);
       pcl::VoxelGrid<pcl::PointXYZ> voxel_grid;
       voxel_grid.setInputCloud(point_cloud);
-      voxel_grid.setLeafSize(0.5, 0.5, 0.5);
+      voxel_grid.setLeafSize(filter_leaf_size_, filter_leaf_size_, filter_leaf_size_);
       voxel_grid.filter(*point_cloud_filtered);
 
       //根据猜测位姿进行NDT位姿优化
@@ -1729,7 +1736,7 @@ void PlaneGlobalLocalizationCallback(std_msgs::Bool::ConstPtr msg) {
         new pcl::PointCloud<pcl::PointXYZ>);
     pcl::VoxelGrid<pcl::PointXYZ> voxel_grid;
     voxel_grid.setInputCloud(point_cloud);
-    voxel_grid.setLeafSize(0.5, 0.5, 0.5);
+    voxel_grid.setLeafSize(filter_leaf_size_, filter_leaf_size_, filter_leaf_size_);
     voxel_grid.filter(*point_cloud_filtered);
 
     Eigen::Matrix4f best_transformation_matrix = Eigen::Matrix4f::Identity();
@@ -1865,7 +1872,7 @@ void ConstructOctreeMap(float map_range) {
   PlaneOctree plane_octree_map(map_range, 0.5, 20, 0.05, 0.4, 8.0, 0.35);
   for (int i = 0; i < pose_matrix_vector_.size(); i++) {
     std::string scan_name = program_path_ + "/data/" + relative_path_ +
-                            "/pcd/" + std::to_string(i) + ".pcd";
+                            "/Scans/" + std::to_string(i) + ".pcd";
     pcl::PointCloud<pcl::PointXYZ>::Ptr point_cloud(
         new pcl::PointCloud<pcl::PointXYZ>);
     if (pcl::io::loadPCDFile<pcl::PointXYZ>(scan_name, *point_cloud) == -1) {
@@ -2158,7 +2165,7 @@ int main(int argc, char *argv[]) {
 
   //读位姿数据，同时估计八叉树地图的跨度
   std::string pose_name =
-      program_path_ + "/data/" + relative_path_ + "/pose.json";
+      program_path_ + "/data/" + relative_path_ + "optimized_poses.txt";
   std::cout << "pose_name: " << pose_name << std::endl;
   float map_range;
   ReadPose(pose_name, map_range);

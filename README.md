@@ -83,7 +83,7 @@ Mapping uses the script start_mapping.sh. You need to modify the PROGRAM_PATH pa
 Notes:
 - **Front-end Odometry**: Different front-end odometry modules can be switched in the start_mapping.sh script. Overall, dlio offers higher accuracy but also higher CPU usage.
 - **Front-end Odometry**: Both Livox CustomMsg and ROS PointCloud2 are supported. For fast_lio, use lio_livox.launch and lio_point.launch to distinguish between them. For dlio, configure the subscribed point cloud topics (pointcloud_topic and livox_topic) in dlio_odom.launch.
-- **Back-end Optimization**: The main configuration parameters are in sam_back_end/config/params.yaml. Modify savePCDDirectory to specify the storage location for mapping data (including keyframe point clouds → /pcd, keyframe poses → pose.json, scan context features → sc.bin, point cloud map → FullMap.pcd, mapping trajectory → trajectory.pcd, etc.)
+- **Back-end Optimization**: The main configuration parameters are in sam_back_end/config/params.yaml. Modify savePCDDirectory to specify the storage location for mapping data (including keyframe point clouds → /Scans, keyframe poses → optimized_poses.txt, scan context features → sc.bin, point cloud map → FullMap.pcd, mapping trajectory → trajectory.pcd, etc.)
 
 ### Reconstruction
 ![Reconstruction](docs/readme_assets/construct.png)
